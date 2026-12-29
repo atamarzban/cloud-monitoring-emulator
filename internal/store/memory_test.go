@@ -370,6 +370,102 @@ func TestConcurrentAccess(t *testing.T) {
 	wg.Wait()
 }
 
+func TestConcurrentAlertPolicyCRUD(t *testing.T) {
+	s := NewMemoryStore()
+	ctx := t.Context()
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+
+	for i := range 20 {
+		wg.Go(func() {
+			<-start
+			label := fmt.Sprintf("policy-%d", i)
+			policy, err := s.CreateAlertPolicy(ctx, "proj", &monitoringpb.AlertPolicy{DisplayName: label})
+			if err != nil {
+				t.Errorf("create %s: %v", label, err)
+				return
+			}
+			name := policy.GetName()
+			policy.DisplayName = label + "-updated"
+			if _, err := s.UpdateAlertPolicy(ctx, policy, nil); err != nil {
+				t.Errorf("update %s: %v", name, err)
+				return
+			}
+
+			// Other workers may be at any stage, but this policy must still be present.
+			policies, err := s.ListAlertPolicies(ctx, "proj", "")
+			if err != nil {
+				t.Errorf("list after updating %s: %v", name, err)
+				return
+			}
+			found := false
+			for _, p := range policies {
+				if p.GetName() == name && p.GetDisplayName() == label+"-updated" {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Errorf("updated %s missing from list", name)
+			}
+			if err := s.DeleteAlertPolicy(ctx, name); err != nil {
+				t.Errorf("delete %s: %v", name, err)
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+
+	remaining, err := s.ListAlertPolicies(ctx, "proj", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(remaining) != 0 {
+		t.Errorf("got %d policies after deletes, want none", len(remaining))
+	}
+}
+
+func TestConcurrentMetricDescriptors(t *testing.T) {
+	s := NewMemoryStore()
+	ctx := t.Context()
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+
+	const count = 20
+	for i := range count {
+		wg.Go(func() {
+			<-start
+			typ := fmt.Sprintf("custom.googleapis.com/metric_%d", i)
+			if _, err := s.CreateMetricDescriptor(ctx, "proj", &metric.MetricDescriptor{Type: typ}); err != nil {
+				t.Errorf("create %s: %v", typ, err)
+				return
+			}
+
+			descriptors, err := s.ListMetricDescriptors(ctx, "proj", "")
+			if err != nil {
+				t.Errorf("list after creating %s: %v", typ, err)
+				return
+			}
+			for _, md := range descriptors {
+				if md.GetType() == typ {
+					return
+				}
+			}
+			t.Errorf("created %s missing from list", typ)
+		})
+	}
+	close(start)
+	wg.Wait()
+
+	descriptors, err := s.ListMetricDescriptors(ctx, "proj", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(descriptors) != count {
+		t.Errorf("got %d descriptors after creates, want %d", len(descriptors), count)
+	}
+}
+
 func TestState(t *testing.T) {
 	s := NewMemoryStore()
 	ctx := context.Background()
